@@ -103,7 +103,7 @@ pub struct Admit {
     mcp_servers: McpServers,
     /// Whether the Python proxy runs beside the gateway, enforcing what only it enforces.
     companion: Companion,
-    buffer_mode: Option<crate::callbacks::buffered_spend::BufferMode>,
+    buffer_mode: Option<litellm_config::BufferedSpendSettings>,
 }
 
 /// Where the end user a body names is read from.

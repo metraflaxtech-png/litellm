@@ -1,27 +1,9 @@
 //! Legacy Messages charges for the Python spend writer's balance and daily transaction lists.
 
 use std::collections::BTreeMap;
-use litellm_config::Config;
 use litellm_redis_store::transaction_buffer::{TransactionBuffer, Queue};
 use litellm_spend_log_writer::QueuedSpendLog;
 use serde_json::{Value, json};
-
-/// The accounting configuration shared by admission and the background writer.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct BufferMode {
-    pub ledger: bool,
-    pub keep_logs: bool,
-}
-
-impl BufferMode {
-    pub fn read(config: &Config) -> Option<Self> {
-        let settings = &config.general_settings.additional_fields;
-        crate::redis::use_transaction_buffer(config).then(|| Self {
-            ledger: settings.get("use_spend_logs_ledger").and_then(|v| v.as_bool()) != Some(false),
-            keep_logs: settings.get("disable_spend_logs").and_then(|v| v.as_bool()) != Some(true),
-        })
-    }
-}
 
 pub(super) async fn deliver(
     buffer: &TransactionBuffer,

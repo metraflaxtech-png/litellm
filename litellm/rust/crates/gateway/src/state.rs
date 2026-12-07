@@ -107,7 +107,7 @@ impl AppState {
                 &variables,
                 batch_write_at,
                 auth_cache.clone(),
-                crate::callbacks::buffered_spend::BufferMode::read(config),
+                config.general_settings.buffered_spend(),
             ))
         });
         let flushes = FlushSupervisor::default();

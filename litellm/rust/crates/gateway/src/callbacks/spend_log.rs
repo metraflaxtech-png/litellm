@@ -27,7 +27,8 @@ use rand::Rng;
 use tokio::sync::Notify;
 
 use litellm_redis_store::transaction_buffer::{TransactionBuffer, MAX_PARKED_ROWS};
-use super::buffered_spend::{self, BufferMode};
+use super::buffered_spend;
+use litellm_config::BufferedSpendSettings;
 use super::{Registered, budget_check::BudgetCheck, parallel_request_limiter::REDIS_DEFAULT_TTL};
 use crate::{
     RedisClients,
@@ -73,7 +74,7 @@ pub struct SpendLogs<S: LedgerStore = PgLedgerStore> {
     writer: Arc<SpendLogWriter<S>>,
     wake: Arc<Notify>,
     interval: Duration,
-    buffer: Option<(TransactionBuffer, BufferMode)>,
+    buffer: Option<(TransactionBuffer, BufferedSpendSettings)>,
     pass: tokio::sync::Mutex<()>,
 }
 
@@ -102,7 +103,7 @@ impl SpendLog {
         environment: &Environment,
         batch_write_at: Duration,
         auth_cache: Arc<AuthCache>,
-        mode: Option<BufferMode>,
+        mode: Option<BufferedSpendSettings>,
     ) -> Self {
         let settings = settings(environment);
         let store = PgLedgerStore::new(
@@ -137,7 +138,7 @@ impl SpendLog {
         }
     }
 
-    pub(crate) fn buffer_mode(&self) -> Option<BufferMode> { self.logs.buffer.as_ref().map(|(_,mode)| *mode) }
+    pub(crate) fn buffer_mode(&self) -> Option<BufferedSpendSettings> { self.logs.buffer.as_ref().map(|(_,mode)| *mode) }
 
     /// The spend counters the callback charges, which a spend reset another pod announces is
     /// applied to.
@@ -167,7 +168,7 @@ impl SpendLog {
 
 impl<S: LedgerStore + 'static> SpendLogs<S> {
     /// A writer over `store` whose flush loop runs every `interval` from here on.
-    fn flushed(store: S, settings: WriterSettings, interval: Duration, buffer: Option<(TransactionBuffer, BufferMode)>) -> Arc<Self> {
+    fn flushed(store: S, settings: WriterSettings, interval: Duration, buffer: Option<(TransactionBuffer, BufferedSpendSettings)>) -> Arc<Self> {
         let wake = Arc::new(Notify::new());
         let woken = wake.clone();
         let writer = Arc::new(SpendLogWriter::new(

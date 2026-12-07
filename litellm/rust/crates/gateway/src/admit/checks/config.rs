@@ -69,19 +69,17 @@ pub(super) fn settings(admit: &Admit, request: &Parts) -> Option<Reason> {
         }
         StoredConfig::Unused | StoredConfig::Loaded(_) => {}
     }
-    let mode = crate::callbacks::buffered_spend::BufferMode::read(&admit.config);
+    let mode = admit.config.general_settings.buffered_spend();
     if mode != admit.buffer_mode {
-        return Some(Reason::new(Refused::Settings, "general_settings.use_redis_transaction_buffer"));
+        return Some(Reason::new(
+            Refused::Settings,
+            "general_settings.use_redis_transaction_buffer",
+        ));
     }
-    let buffered = mode.is_some() && admit.companion == Companion::Python
+    let buffered = mode.is_some()
+        && admit.companion == Companion::Python
         && matches!(request.uri.path(), "/messages" | "/v1/messages");
-    unhonored_settings(&admit.config, &admit.environment, admit.companion)
-        .filter(|key| !(buffered && match key.as_ref() {
-            "general_settings.use_redis_transaction_buffer" => true,
-            "general_settings.use_spend_logs_ledger" | "general_settings.disable_spend_logs" =>
-                admit.config.general_settings.additional_fields.get(key.trim_start_matches("general_settings.")).is_some_and(|value| value.is_bool()),
-            _ => false,
-        }))
+    unhonored_settings(&admit.config, &admit.environment, admit.companion, buffered)
         .chain(stored_objects(admit))
         .chain(forwarded_mcp_headers(admit))
         .next()
@@ -139,10 +137,11 @@ fn unhonored_settings<'a>(
     config: &'a Config,
     environment: &Environment,
     companion: Companion,
+    buffered: bool,
 ) -> impl Iterator<Item = Box<str>> + 'a {
     unread(config)
         .chain(variables(environment))
-        .chain(general(config))
+        .chain(general(config, buffered))
         .chain(unenforced(config, companion))
         .chain(router(&config.router_settings))
         .chain(litellm(config))
@@ -261,7 +260,7 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
 /// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
 /// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
-fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
+fn general(config: &Config, buffered: bool) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
         litellm_license: _,
@@ -305,6 +304,9 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         background_health_checks,
         store_model_in_db: _,
         disable_error_logs,
+        use_redis_transaction_buffer,
+        use_spend_logs_ledger,
+        disable_spend_logs,
         store_prompts_in_spend_logs,
         maximum_spend_logs_retention_period: _,
         maximum_spend_logs_retention_interval: _,
@@ -371,6 +373,17 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             proxy_batch_write_at => unschedulable,
             store_prompts_in_spend_logs => stores_prompts,
         ]
+    )
+    .chain(
+        set!(
+            "general_settings.",
+            [
+                disable_spend_logs,
+                use_redis_transaction_buffer,
+                use_spend_logs_ledger
+            ]
+        )
+        .filter(move |_| !buffered),
     )
     .chain(other(
         "general_settings.",
@@ -630,13 +643,40 @@ mod tests {
     use crate::McpServers;
 
     fn found(config: &Config) -> Vec<String> {
-        unhonored_settings(config, &Environment::default(), Companion::Python)
+        unhonored_settings(config, &Environment::default(), Companion::Python, false)
             .map(String::from)
             .collect()
     }
 
     fn written(yaml: &str) -> Vec<String> {
         found(&Config::from_yaml(yaml).unwrap())
+    }
+
+    #[rstest]
+    #[case::messages("/v1/messages", "", true)]
+    #[case::alias("/messages", "  use_spend_logs_ledger: false", true)]
+    #[case::other_endpoint("/v1/responses", "", false)]
+    #[case::unsupported_ledger_value("/v1/messages", "  use_spend_logs_ledger: 'false'", false)]
+    #[case::unsupported_log_value("/v1/messages", "  disable_spend_logs: null", false)]
+    #[case::other_setting("/v1/messages", "  custom_auth: my.auth", false)]
+    fn buffered_accounting_only_admits_messages_the_writer_can_handle(
+        #[case] path: &str,
+        #[case] extra: &str,
+        #[case] admitted: bool,
+    ) {
+        let yaml = format!("general_settings:\n  use_redis_transaction_buffer: true\n{extra}");
+        let config = Config::from_yaml(&yaml).unwrap();
+        let admit = Admit {
+            buffer_mode: config.general_settings.buffered_spend(),
+            companion: Companion::Python,
+            ..Admit::over(&config, vec![])
+        };
+        let (request, ()) = axum::http::Request::builder()
+            .uri(path)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(settings(&admit, &request).is_none(), admitted);
     }
 
     #[rstest]
@@ -941,6 +981,7 @@ mod tests {
                 &config,
                 &Environment::read(&lookup).unwrap(),
                 Companion::Python,
+                false,
             )
             .map(String::from)
             .collect::<Vec<_>>(),
@@ -1057,7 +1098,8 @@ mod tests {
             unhonored_settings(
                 &Config::from_yaml(yaml).unwrap(),
                 &Environment::default(),
-                companion
+                companion,
+                false,
             )
             .map(String::from)
             .collect::<Vec<_>>(),
@@ -1090,6 +1132,7 @@ mod tests {
                 &Config::from_yaml(yaml).unwrap(),
                 &environment,
                 Companion::Python,
+                false,
             )
             .map(String::from)
             .collect::<Vec<_>>(),

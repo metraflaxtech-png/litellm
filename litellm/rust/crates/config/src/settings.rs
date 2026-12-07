@@ -2,8 +2,8 @@ use std::{num::NonZeroUsize, time::Duration};
 
 use litellm_python_compat::{
     Value as PyValue,
-    flags::lax_bool,
-    lenient::{IsTrue, LaxBool, StrBool, Truthy},
+    flags::{lax_bool, str_to_bool_or_truthy},
+    lenient::{IsTrue, LaxBool, Lenient, StrBool, Truthy},
     number::seconds,
     pydantic::{validate_float, validate_int},
 };
@@ -129,6 +129,16 @@ fn lax_bool_with_presence<'de, D: Deserializer<'de>>(
     Ok(Some(value.into_inner()))
 }
 
+fn transaction_buffer_flag<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    Ok(Some(
+        PyValue::deserialize(deserializer)
+            .ok()
+            .is_some_and(|value| str_to_bool_or_truthy(&value)),
+    ))
+}
+
 /// A flag the proxy turns on only when it `is True`, read here by `lax_bool` as every flag is.
 /// The two agree on a boolean and disagree on a value `lax_bool` reads as on, such as `"true"` or
 /// `1`, which the proxy reads as off.
@@ -207,6 +217,12 @@ pub struct GeneralSettings {
     pub health_check_interval: u64,
     pub health_check_concurrency: Option<u64>,
     pub store_model_in_db: Option<bool>,
+    #[serde(deserialize_with = "transaction_buffer_flag")]
+    pub use_redis_transaction_buffer: Option<bool>,
+    #[serde(deserialize_with = "crate::value::when_present")]
+    pub use_spend_logs_ledger: Option<Lenient<bool>>,
+    #[serde(deserialize_with = "crate::value::when_present")]
+    pub disable_spend_logs: Option<Lenient<bool>>,
     #[serde(default, deserialize_with = "lax_bool_with_presence")]
     pub disable_error_logs: Option<Option<bool>>,
     #[serde(default, deserialize_with = "lax_bool_with_presence")]
@@ -253,7 +269,7 @@ pub struct GeneralSettings {
     pub allowed_ips: Option<AddressList>,
     #[serde_as(as = "IsTrue")]
     pub use_x_forwarded_for: bool,
-    #[serde(deserialize_with = "crate::routes::where_the_key_is_written")]
+    #[serde(deserialize_with = "crate::value::when_present")]
     pub allowed_routes: Option<RouteList>,
     pub custom_auth: Option<String>,
     pub litellm_key_header_name: Option<String>,
@@ -274,6 +290,29 @@ pub struct GeneralSettings {
     pub user_api_key_cache_max_size: Option<NonZeroUsize>,
     #[serde(flatten)]
     pub additional_fields: AdditionalFields,
+}
+
+/// The accounting policy for buffered Messages that the Rust gateway can serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferedSpendSettings {
+    pub ledger: bool,
+    pub keep_logs: bool,
+}
+
+impl GeneralSettings {
+    pub fn buffered_spend(&self) -> Option<BufferedSpendSettings> {
+        if self.use_redis_transaction_buffer != Some(true) {
+            return None;
+        }
+        let flag = |setting: &Option<Lenient<bool>>, default| match setting {
+            Some(value) => value.valid().copied(),
+            None => Some(default),
+        };
+        Some(BufferedSpendSettings {
+            ledger: flag(&self.use_spend_logs_ledger, true)?,
+            keep_logs: !flag(&self.disable_spend_logs, false)?,
+        })
+    }
 }
 
 impl Default for GeneralSettings {
@@ -307,6 +346,9 @@ impl Default for GeneralSettings {
             health_check_interval: 300,
             health_check_concurrency: None,
             store_model_in_db: None,
+            use_redis_transaction_buffer: None,
+            use_spend_logs_ledger: None,
+            disable_spend_logs: None,
             disable_error_logs: None,
             store_prompts_in_spend_logs: None,
             maximum_spend_logs_retention_period: None,
@@ -434,6 +476,59 @@ mod tests {
 
     use super::{GeneralSettings, IsTrueFlag, LiteLlmSettings, RetentionPeriod};
     use crate::{Config, JwtAuthSettings, RouteList};
+
+    /// Expected values from `str_to_bool(value) if isinstance(value, str) else value` read as a condition,
+    /// how `get_transaction_buffer_redis_cache` and `should_commit_spend_updates_to_redis` read the setting.
+    #[rstest]
+    #[case::text_true("\"true\"", true)]
+    #[case::padded_text("\" True \"", true)]
+    #[case::text_false("\"false\"", false)]
+    #[case::yes_is_not_true("\"yes\"", false)]
+    #[case::on_is_not_true("\"on\"", false)]
+    #[case::text_one_is_not_true("\"1\"", false)]
+    #[case::number_one("1", true)]
+    #[case::number_zero("0", false)]
+    #[case::boolean("true", true)]
+    #[case::null("null", false)]
+    fn the_transaction_buffer_flag_reads_like_str_to_bool(
+        #[case] value: &str,
+        #[case] expected: bool,
+    ) {
+        let config = Config::from_yaml(&format!(
+            "general_settings:\n  use_redis_transaction_buffer: {value}"
+        ))
+        .unwrap();
+        assert_eq!(
+            config.general_settings.use_redis_transaction_buffer == Some(true),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::unbuffered("{}", None)]
+    #[case::explicitly_disabled("{use_redis_transaction_buffer: false}", None)]
+    #[case::default_ledger_and_logs("{use_redis_transaction_buffer: true}", Some((true, true)))]
+    #[case::legacy_with_logs("{use_redis_transaction_buffer: true, use_spend_logs_ledger: false}", Some((false, true)))]
+    #[case::ledger_without_logs("{use_redis_transaction_buffer: true, disable_spend_logs: true}", Some((true, false)))]
+    #[case::legacy_without_logs("{use_redis_transaction_buffer: true, use_spend_logs_ledger: false, disable_spend_logs: true}", Some((false, false)))]
+    #[case::quoted_ledger_flag(
+        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: 'false'}",
+        None
+    )]
+    #[case::explicit_null("{use_redis_transaction_buffer: true, disable_spend_logs: null}", None)]
+    fn buffered_spend_selects_the_accounting_and_detail_policy(
+        #[case] settings: &str,
+        #[case] expected: Option<(bool, bool)>,
+    ) {
+        let config = Config::from_yaml(&format!("general_settings: {settings}")).unwrap();
+        assert_eq!(
+            config
+                .general_settings
+                .buffered_spend()
+                .map(|mode| (mode.ledger, mode.keep_logs)),
+            expected
+        );
+    }
 
     #[rstest]
     #[case::fractions_in_the_order_written(
