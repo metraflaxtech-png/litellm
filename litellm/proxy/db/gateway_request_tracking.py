@@ -32,6 +32,7 @@ from pydantic import TypeAdapter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import RedisCache
+from litellm.rust_bridge._rust import TransactionBuffer
 from litellm.constants import (
     GATEWAY_REQUESTS_MAX_ROWS_PER_UPSERT,
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
@@ -270,8 +271,10 @@ class GatewayRequestRedisBuffer:
     they ride along with its next flush instead of vanishing with the pop.
     """
 
-    def __init__(self, *, redis_cache: RedisCache, pod_lock_manager: PodLockManager) -> None:
+    def __init__(self, *, redis_cache: RedisCache, pod_lock_manager: PodLockManager,
+                 producer: TransactionBuffer | None = None) -> None:
         self._redis_cache: Final = redis_cache
+        self._producer: Final = producer
         self._pod_lock_manager: Final = pod_lock_manager
 
     @with_service_target(_GATEWAY_REQUEST_QUEUE_TARGET)
@@ -282,6 +285,9 @@ class GatewayRequestRedisBuffer:
             (key.date, key.category, key.route, key.status_code, counts.successful_requests, counts.failed_requests)
             for key, counts in snapshot.items()
         )
+        if self._producer is not None:
+            await self._producer.gateway_counts(rows)
+            return
         await self._redis_cache.async_rpush(  # pyright: ignore[reportUnknownMemberType]  # redis cache span parameter is untyped
             key=REDIS_GATEWAY_REQUESTS_BUFFER_KEY_V2, values=(json.dumps(rows),)
         )

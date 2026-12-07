@@ -64,6 +64,20 @@ struct Identity<'a> {
     key_alias: Option<&'a str>,
 }
 
+impl<'a> Identity<'a> {
+    fn of(charged: &'a Charged) -> Self {
+        Identity {
+            token: charged.key_hash.as_deref(),
+            user_id: charged.user_id.as_deref(),
+            team_id: charged.team.as_ref().map(|team| team.id.as_str()),
+            org_id: charged.org.as_ref().map(|org| org.id.as_str()),
+            project_id: charged.project.as_ref().map(|project| project.id.as_str()),
+            end_user_id: charged.end_user_id.as_deref(),
+            key_alias: charged.key_alias.as_deref(),
+        }
+    }
+}
+
 /// The call's one row. It names no model access group to charge, since `host/auth` declines a
 /// key that has one.
 #[derive(Serialize)]
@@ -243,21 +257,45 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
         cache_key: served.cache_key.unwrap_or(CACHE_OFF),
     };
     let input = SpendLogInput::Success {
-        identity: Identity {
-            token: charged.key_hash.as_deref(),
-            user_id: charged.user_id.as_deref(),
-            team_id: charged.team.as_ref().map(|team| team.id.as_str()),
-            org_id: charged.org.as_ref().map(|org| org.id.as_str()),
-            project_id: charged.project.as_ref().map(|project| project.id.as_str()),
-            end_user_id: charged.end_user_id.as_deref(),
-            key_alias: charged.key_alias.as_deref(),
-        },
+        identity: Identity::of(charged),
         call_type: served.call_type.into(),
         stream: served.stream,
         stream_complete: served.stream,
         row: RowRequest { row },
     };
     serde_json::to_value(input).ok()
+}
+
+pub(super) fn failure(call: &litellm_gateway_inference::record::CallState) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let error = call.failure.as_ref()?;
+    let who = &call.charged;
+    let identity = Identity::of(who);
+    let model = call.model()?;
+    let attempt = call.failed_attempts.last();
+    let target = attempt.map(|attempt| &attempt.deployment);
+    let call_type = <&str>::from(call.call_type?);
+    let start = Moment::of(call.start())?;
+    let end = Moment::of(call.end()?)?;
+    let status = error.error_information(|_| String::new()).error_code;
+    let row = json!({
+        "call_type":call_type, "now":unix(SystemTime::now()), "fallback_session_id":call.trace_id,
+        "start_time":start, "end_time":end, "completion_start_time":end,
+        "is_configured_model_group":true, "cache_key":CACHE_OFF,
+        "metadata":{
+            "user_api_key":identity.token, "user_api_key_hash":identity.token, "user_api_key_alias":identity.key_alias,
+            "user_api_key_user_id":identity.user_id, "user_api_key_team_id":identity.team_id,
+            "user_api_key_org_id":identity.org_id,"user_api_key_project_id":identity.project_id,
+            "user_api_key_end_user_id":identity.end_user_id,"model_group":model,"status":"failure",
+            "model_info":{"id":target.map(|d| &d.id)}, "error_information":{"error_code":status},
+            "user_api_key_request_route":"/v1/messages",
+            "tags":call.user_agent.as_deref().into_iter().flat_map(user_agent_tags).collect::<Vec<_>>()
+        },
+        "litellm_params":{"litellm_call_id":call.call_id},
+        "kwargs":{"model":model,"litellm_call_id":call.call_id,"litellm_trace_id":call.trace_id,
+            "custom_llm_provider":target.map(|d| d.provider())}
+    });
+    Some(json!({"kind":"failure","identity":identity,"enrich":true,"track":true,"rows":[{"row":row}]}))
 }
 
 #[cfg(test)]

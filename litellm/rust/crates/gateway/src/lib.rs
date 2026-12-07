@@ -205,7 +205,8 @@ pub(crate) async fn inference_over(
             .chain(spend_log.map(SpendLog::to_registered))
             .collect(),
     )?
-    .logging_over(router.clone());
+    .logging_over(router.clone())
+    .with_error_counts(spend_log.filter(|log| log.buffer_mode().is_some()).map(|log| log.requests.clone()));
     let gateway = Gateway::new(
         resources.core.clone(),
         resources.http.clone(),
@@ -331,6 +332,7 @@ mod tests {
             &Environment::default(),
             std::time::Duration::from_secs(10),
             crate::host::auth::keys::memory_cache(),
+            None,
         );
         let inference = build_inference(
             &config,

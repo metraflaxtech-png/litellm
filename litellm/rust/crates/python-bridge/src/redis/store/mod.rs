@@ -2,6 +2,7 @@ pub(crate) mod active_teams;
 pub(crate) mod auth_cache;
 pub(crate) mod cache_invalidation;
 pub(crate) mod deployment_health;
+pub(crate) mod transaction_buffer;
 mod policy;
 pub(crate) mod rate_limits;
 pub(crate) mod request;

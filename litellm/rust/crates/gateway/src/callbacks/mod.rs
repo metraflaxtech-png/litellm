@@ -8,6 +8,7 @@
 
 pub mod budget_check;
 pub(crate) mod budgets;
+pub(crate) mod buffered_spend;
 mod fields;
 pub mod flushing;
 pub mod hosted;
@@ -180,6 +181,7 @@ pub struct Callbacks {
     callbacks: Vec<Registered>,
     /// What builds a call's `StandardLoggingPayload` for the callbacks that read it.
     payloads: LoggingPayloads,
+    errors: Option<Arc<crate::GatewayRequests>>,
 }
 
 impl Callbacks {
@@ -209,6 +211,7 @@ impl Callbacks {
         Ok(Self {
             callbacks,
             payloads: LoggingPayloads::default(),
+            errors: None,
         })
     }
 
@@ -220,6 +223,11 @@ impl Callbacks {
             payloads: LoggingPayloads::over(router),
             ..self
         }
+    }
+
+    pub(crate) fn with_error_counts(mut self, errors: Option<Arc<crate::GatewayRequests>>) -> Self {
+        self.errors = errors;
+        self
     }
 
     pub(crate) fn begin(self: &Arc<Self>, identity: &Authenticated<RustRows>) -> Call {
@@ -279,6 +287,9 @@ impl Call {
     }
 
     async fn run_turns(&self, point: Point) -> Result<(), HookError> {
+        if point == Point::PostCallFailure && let Some(errors) = &self.callbacks.errors {
+            record::read(|call| errors.record_failure(call));
+        }
         let hook = point.hook();
         let mut logged: Option<Option<StandardLoggingPayload>> = None;
         for (registered, state) in self.callbacks.callbacks.iter().zip(&self.states) {
@@ -334,7 +345,15 @@ impl Call {
             host: self.callbacks.payloads.host(),
         });
         let input =
-            record::read(|entries| fields::input(entries, hook, subscription.reads, logged))
+            record::read(|entries| {
+                let mut input = fields::input(entries, hook, subscription.reads, logged);
+                if self.callbacks.errors.is_some() && hook == Hook::PostCallFailure
+                    && subscription.reads.contains(litellm_callbacks::Field::SpendLogInput)
+                    && let Some(row) = spend_log_input::failure(entries) {
+                    input.fields.insert(litellm_callbacks::Field::SpendLogInput, row);
+                }
+                input
+            })
                 .ok_or(Cause::NoRecord)?;
         let output = match &registered.host {
             Some(host) => {

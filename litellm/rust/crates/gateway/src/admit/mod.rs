@@ -103,6 +103,7 @@ pub struct Admit {
     mcp_servers: McpServers,
     /// Whether the Python proxy runs beside the gateway, enforcing what only it enforces.
     companion: Companion,
+    buffer_mode: Option<crate::callbacks::buffered_spend::BufferMode>,
 }
 
 /// Where the end user a body names is read from.
@@ -193,6 +194,7 @@ impl Admit {
             inference: Some(state.inference.clone()),
             mcp_servers: state.mcp_servers.clone(),
             companion,
+            buffer_mode: state.spend_logs.as_ref().and_then(|logs| logs.buffer_mode()),
             ..Self::with_defaults(config, state.inference.router.clone(), deployed)
         }
     }
@@ -221,6 +223,7 @@ impl Admit {
             inference: None,
             mcp_servers: McpServers::default(),
             companion: Companion::Alone,
+            buffer_mode: None,
         }
     }
 

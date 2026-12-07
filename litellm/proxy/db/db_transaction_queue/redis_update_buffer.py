@@ -17,6 +17,7 @@ from pydantic import TypeAdapter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import RedisCache
+from litellm.rust_bridge._rust import TransactionBuffer
 from litellm.constants import (
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
     REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY,
@@ -186,6 +187,7 @@ class RedisUpdateBuffer:
         redis_cache: RedisCache | None = None,
     ):
         self.redis_cache = redis_cache
+        self.producer: TransactionBuffer | None = None
 
     @staticmethod
     def should_commit_spend_updates_to_redis() -> bool:
@@ -706,9 +708,11 @@ class RedisUpdateBuffer:
         if self.redis_cache is None or len(rows) == 0 or not self.should_commit_spend_updates_to_redis():
             return False
         try:
-            buffer_size: Final = await self.redis_cache.async_rpush_and_trim(
+            encoded: Final = tuple(_encode_spend_log_row(row) for row in rows)
+            producer: Final = self.producer
+            buffer_size: Final = await producer.park(encoded, max_rows) if producer is not None else await self.redis_cache.async_rpush_and_trim(
                 key=REDIS_SPEND_LOGS_BUFFER_KEY,
-                values=tuple(_encode_spend_log_row(row) for row in rows),
+                values=encoded,
                 max_len=max_rows,
             )
             overflow: Final = buffer_size - max_rows

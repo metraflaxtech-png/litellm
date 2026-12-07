@@ -11,10 +11,6 @@
 //!
 //! The flush runs as a [`crate::periodic::PeriodicJob`] every `PROXY_BATCH_WRITE_AT` seconds and
 //! once more on shutdown, as `update_gateway_requests_job` does.
-//!
-//! Accepted differences: the proxy's `use_redis_transaction_buffer` path, which pushes snapshots
-//! to Redis for one lock-holding pod to write, is not ported, because a config that sets it is
-//! answered by Python.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -51,6 +47,7 @@ type RouteRows = BTreeMap<(String, Category, &'static str), Vec<(Key, Counts)>>;
 pub struct GatewayRequests {
     clock: fn() -> Timestamp,
     counts: Mutex<Snapshot>,
+    errors: Mutex<HashMap<(String, String, String, String, String, i32), i64>>,
 }
 
 impl GatewayRequests {
@@ -62,6 +59,7 @@ impl GatewayRequests {
         Self {
             clock,
             counts: Mutex::new(Snapshot::new()),
+            errors: Mutex::default(),
         }
     }
 
@@ -100,6 +98,36 @@ impl GatewayRequests {
             .collect();
         lines.sort();
         lines.join("\n")
+    }
+
+    pub(crate) fn record_failure(&self, call: &litellm_gateway_inference::record::CallState) {
+        let Some(failure) = &call.failure else { return; };
+        let Ok(start) = Timestamp::try_from(call.start()) else { return; };
+        let status = failure.error_information(|_| String::new()).error_code
+            .and_then(|code| code.parse::<i32>().ok()).filter(|code| (100..600).contains(code)).unwrap_or_default();
+        let who = &call.charged;
+        let key = (start.strftime("%Y-%m-%d").to_string(), who.key_hash.clone().unwrap_or_default(),
+            who.team.as_ref().map(|team| team.id.clone()).unwrap_or_default(), who.user_id.clone().unwrap_or_default(),
+            call.model().unwrap_or_default().to_owned(), status);
+        *self.errors.lock().entry(key).or_default() += 1;
+    }
+
+    pub(crate) async fn flush_buffer(&self, buffer: &litellm_redis_store::transaction_buffer::TransactionBuffer) {
+        let snapshot = self.drain();
+        let counts: Vec<_> = snapshot.iter().map(|(key, count)| (key.date.clone(), <&str>::from(key.category).to_owned(),
+            key.route.to_owned(), Some(i32::from(key.status_code)), count.successful, count.failed)).collect();
+        if let Err(error) = buffer.gateway_counts(&counts).await {
+            tracing::warn!(%error, "Redis gateway count push failed");
+            self.restore(snapshot);
+        }
+        let errors = std::mem::take(&mut *self.errors.lock());
+        let rows: Vec<_> = errors.iter().map(|((date,key,team,user,model,code),count)|
+            (date.clone(),key.clone(),team.clone(),user.clone(),model.clone(),*code,*count)).collect();
+        if let Err(error) = buffer.request_errors(&rows).await {
+            tracing::warn!(%error, "Redis request error push failed");
+            let mut current = self.errors.lock();
+            for (key, count) in errors { *current.entry(key).or_default() += count; }
+        }
     }
 
     fn drain(&self) -> Snapshot {

@@ -127,6 +127,8 @@ mod _rust {
     #[pymodule_export]
     use crate::redis::client::PyRedisClient;
     #[pymodule_export]
+    use crate::redis::store::transaction_buffer::PyTransactionBuffer;
+    #[pymodule_export]
     use crate::redis::store::active_teams::{PyActiveMember, PyActiveTeams};
     #[pymodule_export]
     use crate::redis::store::auth_cache::{

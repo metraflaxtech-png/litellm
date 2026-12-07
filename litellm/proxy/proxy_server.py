@@ -3504,7 +3504,9 @@ def _gateway_request_redis_buffer() -> GatewayRequestRedisBuffer | None:
     redis_cache: Final = writer.redis_update_buffer.redis_cache
     if redis_cache is None or not writer.redis_update_buffer.should_commit_spend_updates_to_redis():
         return None
-    return GatewayRequestRedisBuffer(redis_cache=redis_cache, pod_lock_manager=writer.pod_lock_manager)
+    return GatewayRequestRedisBuffer(
+        redis_cache=redis_cache, pod_lock_manager=writer.pod_lock_manager, producer=redis_cache.transaction_buffer
+    )
 
 
 def _request_error_redis_buffer() -> RequestErrorRedisBuffer | None:
@@ -3512,7 +3514,9 @@ def _request_error_redis_buffer() -> RequestErrorRedisBuffer | None:
     redis_cache: Final = writer.redis_update_buffer.redis_cache
     if redis_cache is None or not writer.redis_update_buffer.should_commit_spend_updates_to_redis():
         return None
-    return RequestErrorRedisBuffer(redis_cache=redis_cache, pod_lock_manager=writer.pod_lock_manager)
+    return RequestErrorRedisBuffer(
+        redis_cache=redis_cache, pod_lock_manager=writer.pod_lock_manager, producer=redis_cache.transaction_buffer
+    )
 
 
 ### REDIS QUEUE ###

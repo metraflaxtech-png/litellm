@@ -26,6 +26,8 @@ use litellm_spend_log_writer::{
 use rand::Rng;
 use tokio::sync::Notify;
 
+use litellm_redis_store::transaction_buffer::{TransactionBuffer, MAX_PARKED_ROWS};
+use super::buffered_spend::{self, BufferMode};
 use super::{Registered, budget_check::BudgetCheck, parallel_request_limiter::REDIS_DEFAULT_TTL};
 use crate::{
     RedisClients,
@@ -71,12 +73,15 @@ pub struct SpendLogs<S: LedgerStore = PgLedgerStore> {
     writer: Arc<SpendLogWriter<S>>,
     wake: Arc<Notify>,
     interval: Duration,
+    buffer: Option<(TransactionBuffer, BufferMode)>,
+    pass: tokio::sync::Mutex<()>,
 }
 
 /// The spend log callback and what it keeps for the life of the process: the writer it queues
 /// to, the spend counters it charges and the host that answers it. A reloaded config registers the
 /// same callback again, so no row queued under the old config is lost.
 pub struct SpendLog {
+    pub(crate) requests: Arc<crate::GatewayRequests>,
     logs: Arc<SpendLogs>,
     callback: Arc<dyn ErasedCallback>,
     host: Arc<RustSpendLogHost>,
@@ -91,19 +96,20 @@ impl SpendLog {
     /// when there is one, and the writer it queues to, whose flush loop runs every
     /// `batch_write_at` and its jitter from here on. A cold counter with no row starts from the
     /// spend `auth_cache` holds.
-    pub fn start(
+    pub(crate) fn start(
         database: &Database,
         redis: &RedisClients,
         environment: &Environment,
         batch_write_at: Duration,
         auth_cache: Arc<AuthCache>,
+        mode: Option<BufferMode>,
     ) -> Self {
         let settings = settings(environment);
         let store = PgLedgerStore::new(
             SpendLogRepository::new(database.clone()),
             settings.transaction_timeout,
         );
-        let logs = SpendLogs::flushed(store, settings, batch_write_at);
+        let logs = SpendLogs::flushed(store, settings, batch_write_at, redis.transaction_buffer.clone().map(TransactionBuffer::new).zip(mode));
         let counters = SpendCounters::new(redis.coordination.clone().map(|client| Remote {
             client,
             default_ttl: REDIS_DEFAULT_TTL,
@@ -122,6 +128,7 @@ impl SpendLog {
             tokens: Arc::new(TokenRedactor::new(0, Vec::new())),
         });
         Self {
+            requests: Arc::new(crate::GatewayRequests::new()),
             logs,
             callback: Arc::new(callback),
             host: Arc::new(RustSpendLogHost::new(Some(rows.clone()), Some(auth_cache))),
@@ -129,6 +136,8 @@ impl SpendLog {
             rows,
         }
     }
+
+    pub(crate) fn buffer_mode(&self) -> Option<BufferMode> { self.logs.buffer.as_ref().map(|(_,mode)| *mode) }
 
     /// The spend counters the callback charges, which a spend reset another pod announces is
     /// applied to.
@@ -158,7 +167,7 @@ impl SpendLog {
 
 impl<S: LedgerStore + 'static> SpendLogs<S> {
     /// A writer over `store` whose flush loop runs every `interval` from here on.
-    fn flushed(store: S, settings: WriterSettings, interval: Duration) -> Arc<Self> {
+    fn flushed(store: S, settings: WriterSettings, interval: Duration, buffer: Option<(TransactionBuffer, BufferMode)>) -> Arc<Self> {
         let wake = Arc::new(Notify::new());
         let woken = wake.clone();
         let writer = Arc::new(SpendLogWriter::new(
@@ -169,6 +178,8 @@ impl<S: LedgerStore + 'static> SpendLogs<S> {
             writer,
             wake,
             interval,
+            buffer,
+            pass: tokio::sync::Mutex::new(()),
         });
         litellm_call_scope::spawn_detached(spend_logs_write_loop(Arc::downgrade(&logs)));
         logs
@@ -176,7 +187,34 @@ impl<S: LedgerStore + 'static> SpendLogs<S> {
 
     /// Writes batches until the queue is empty or a batch write fails.
     async fn flush(&self) {
+        let _pass = self.pass.lock().await;
         while !self.writer.is_empty() {
+            if let Some((buffer, mode)) = &self.buffer {
+                if !mode.ledger {
+                    let rows = self.writer.take(PASS_ROWS);
+                    for (index, entry) in rows.iter().enumerate() {
+                        if let Err(error) = Box::pin(buffered_spend::deliver(buffer, entry, mode.keep_logs)).await {
+                            tracing::warn!(%error, "legacy spend delivery failed, retrying the unwritten charges");
+                            self.writer.enqueue(rows.into_iter().skip(index).collect(), true);
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                if let Err(failure) = Box::pin(self.writer.flush_with_policy(PASS_ROWS, None, !mode.keep_logs, false)).await {
+                    let rows = self.writer.take_failed_pass(failure.pass);
+                    let encoded: Vec<_> = rows.iter().map(|row| row.to_json()).collect();
+                    match buffer.park(&encoded, MAX_PARKED_ROWS).await {
+                        Ok(size) => tracing::warn!(parked = rows.len(), dropped = size.saturating_sub(MAX_PARKED_ROWS), "parked failed ledger write in Redis"),
+                        Err(error) => {
+                            tracing::warn!(%error, "Redis parking failed, keeping ledger rows for retry");
+                            self.writer.enqueue(rows, true);
+                        }
+                    }
+                    return;
+                }
+                continue;
+            }
             if let Err(error) = Box::pin(self.writer.flush(PASS_ROWS, None)).await {
                 tracing::error!(
                     error = %litellm_error::Report::new(&error),
@@ -303,6 +341,7 @@ mod tests {
             Shared(ledger.clone()),
             WriterSettings::default(),
             Duration::from_secs(3_600),
+            None,
         );
         let rows = (0..queued).map(|n| row(&format!("row-{n}"))).collect();
         logs.writer.enqueue(rows, false);

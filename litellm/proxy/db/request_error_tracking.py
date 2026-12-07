@@ -27,6 +27,7 @@ from pydantic import TypeAdapter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import RedisCache
+from litellm.rust_bridge._rust import TransactionBuffer
 from litellm.constants import (
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
     REDIS_REQUEST_ERRORS_BUFFER_KEY,
@@ -232,8 +233,10 @@ async def commit_request_errors_to_db(
 class RequestErrorRedisBuffer:
     """Folds every worker's snapshot through one Redis list so a single pod per interval writes the table."""
 
-    def __init__(self, *, redis_cache: RedisCache, pod_lock_manager: PodLockManager) -> None:
+    def __init__(self, *, redis_cache: RedisCache, pod_lock_manager: PodLockManager,
+                 producer: TransactionBuffer | None = None) -> None:
         self._redis_cache: Final = redis_cache
+        self._producer: Final = producer
         self._pod_lock_manager: Final = pod_lock_manager
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)
@@ -244,6 +247,9 @@ class RequestErrorRedisBuffer:
             (key.date, key.api_key, key.team_id, key.user_id, key.model_group, key.status_code, count)
             for key, count in snapshot.items()
         )
+        if self._producer is not None:
+            await self._producer.request_errors(rows)
+            return
         await self._rpush((json.dumps(rows),))
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)

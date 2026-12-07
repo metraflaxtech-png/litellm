@@ -59,7 +59,7 @@ const LAYERED: [&str; 11] = [
     "litellm_settings.autorouter_presets_url",
 ];
 
-pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
+pub(super) fn settings(admit: &Admit, request: &Parts) -> Option<Reason> {
     match admit.stored {
         StoredConfig::Unread => {
             return Some(Reason::new(Refused::DbConfigNotLoaded, STORE_MODEL_IN_DB));
@@ -69,7 +69,19 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
         }
         StoredConfig::Unused | StoredConfig::Loaded(_) => {}
     }
+    let mode = crate::callbacks::buffered_spend::BufferMode::read(&admit.config);
+    if mode != admit.buffer_mode {
+        return Some(Reason::new(Refused::Settings, "general_settings.use_redis_transaction_buffer"));
+    }
+    let buffered = mode.is_some() && admit.companion == Companion::Python
+        && matches!(request.uri.path(), "/messages" | "/v1/messages");
     unhonored_settings(&admit.config, &admit.environment, admit.companion)
+        .filter(|key| !(buffered && match key.as_ref() {
+            "general_settings.use_redis_transaction_buffer" => true,
+            "general_settings.use_spend_logs_ledger" | "general_settings.disable_spend_logs" =>
+                admit.config.general_settings.additional_fields.get(key.trim_start_matches("general_settings.")).is_some_and(|value| value.is_bool()),
+            _ => false,
+        }))
         .chain(stored_objects(admit))
         .chain(forwarded_mcp_headers(admit))
         .next()

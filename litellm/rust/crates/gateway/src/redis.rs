@@ -220,7 +220,7 @@ async fn optional_environment(secrets: &SecretResolver) -> Option<Params> {
     }
 }
 
-fn use_transaction_buffer(config: &Config) -> bool {
+pub(crate) fn use_transaction_buffer(config: &Config) -> bool {
     config
         .general_settings
         .additional_fields

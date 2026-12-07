@@ -51,6 +51,7 @@ from .evicted_client_closer import running_loop_token
 from .loop_scoped_clients import LoopScopedClients
 
 if TYPE_CHECKING:
+    from litellm.rust_bridge._rust import TransactionBuffer
     from opentelemetry.trace import Span as _Span
     from redis.asyncio import Redis, RedisCluster
     from redis.asyncio.client import Pipeline
@@ -601,6 +602,14 @@ class RedisCache(BaseCache):
     # if users don't provider one, use the default litellm cache
 
     store_settings: RedisStoreSettings | None = None
+
+    @functools.cached_property
+    def transaction_buffer(self) -> "TransactionBuffer | None":
+        from litellm.redis.stores.connection import connect
+        from litellm.rust_bridge._rust import TransactionBuffer
+
+        client: Final = connect(self).client
+        return TransactionBuffer(client) if client is not None else None
 
     def __init__(
         self,

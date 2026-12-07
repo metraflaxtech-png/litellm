@@ -107,6 +107,7 @@ impl AppState {
                 &variables,
                 batch_write_at,
                 auth_cache.clone(),
+                crate::callbacks::buffered_spend::BufferMode::read(config),
             ))
         });
         let flushes = FlushSupervisor::default();
@@ -140,9 +141,10 @@ impl AppState {
         let (database, connected) = connected
             .zip(spend_logs.as_ref())
             .map(|((pools, repositories), spend_logs)| {
-                let requests = Arc::new(GatewayRequests::new());
+                let requests = spend_logs.requests.clone();
                 let flush = gateway_requests_flush(
                     requests.clone(),
+                    spend_logs.buffer_mode().and(redis.transaction_buffer.clone()).map(litellm_redis_store::transaction_buffer::TransactionBuffer::new),
                     GatewayRequestRepository::new(repositories.clone()),
                     batch_write_at,
                 );
@@ -261,13 +263,18 @@ impl AppState {
 /// interval and once more on shutdown.
 fn gateway_requests_flush(
     requests: Arc<GatewayRequests>,
+    buffer: Option<litellm_redis_store::transaction_buffer::TransactionBuffer>,
     repository: GatewayRequestRepository,
     batch_write_at: Duration,
 ) -> PeriodicJob {
     let repository = Arc::new(repository);
     PeriodicJob::start(periodic::batch_write_interval(batch_write_at), move || {
         let (requests, repository) = (requests.clone(), repository.clone());
-        async move { requests.flush(&repository).await }
+        let buffer = buffer.clone();
+        async move { match buffer {
+            Some(buffer) => requests.flush_buffer(&buffer).await,
+            None => requests.flush(&repository).await,
+        } }
     })
 }
 
